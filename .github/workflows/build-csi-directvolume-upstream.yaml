@@ -1,0 +1,184 @@
+name: Build KubeTEE CSI DirectVolume (upstream main + PR 14295)
+
+# KubeTEE packaging only. The driver source under src/tools/csi-kata-directvolume
+# must equal upstream kata-containers main at UPSTREAM_MAIN plus the head of
+# upstream PR 14295 (PR_14295_HEAD); the first job refuses any other tree.
+# csi-sanity uses the script of upstream PR 14296 at PR_14296_HEAD, copied into
+# the CI checkout only, so the source tree stays equal to upstream.
+
+on:
+  push:
+    branches:
+      - kubetee-csi-main-pr14295
+    paths:
+      - 'src/tools/csi-kata-directvolume/**'
+      - '.github/workflows/build-csi-directvolume-upstream.yaml'
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE_NAME: kubetee-ai/kata-directvolume
+  DRIVER_DIR: src/tools/csi-kata-directvolume
+  UPSTREAM_REPO: https://github.com/kata-containers/kata-containers.git
+  UPSTREAM_MAIN: 523d9b360e1468f2170409cdc6b2ded4b5b78c2c
+  PR_14295_HEAD: 042ec6058fa85d2b4923f7d4ad68a3615cd1e868
+  PR_14296_HEAD: 558ef9cebdef7e80eb06ad3be3f2bd9d99b4628f
+  CSI_TEST_VERSION: v5.6.0
+
+jobs:
+  test:
+    name: Source provenance, unit tests, csi-sanity
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Verify the driver tree is upstream main plus PR 14295 only
+        run: |
+          set -euo pipefail
+          git fetch --no-tags --depth=1 "$UPSTREAM_REPO" "$UPSTREAM_MAIN"
+          git fetch --no-tags --depth=2 "$UPSTREAM_REPO" "$PR_14295_HEAD"
+          want="$(git diff "${PR_14295_HEAD}~1" "$PR_14295_HEAD" | git patch-id --stable | cut -d' ' -f1)"
+          got="$(git diff "$UPSTREAM_MAIN" HEAD -- "$DRIVER_DIR" | git patch-id --stable | cut -d' ' -f1)"
+          echo "PR 14295 patch-id:              $want"
+          echo "upstream main..HEAD (driver):   $got"
+          test -n "$want"
+          test "$want" = "$got"
+          echo 'Files that differ from upstream main in the whole tree:'
+          git diff --name-only "$UPSTREAM_MAIN" HEAD
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: ${{ env.DRIVER_DIR }}/go.mod
+          cache-dependency-path: ${{ env.DRIVER_DIR }}/go.sum
+
+      - name: Unit tests
+        working-directory: ${{ env.DRIVER_DIR }}
+        run: go test -v -count=1 ./...
+
+      - name: Install csi-sanity ${{ env.CSI_TEST_VERSION }}
+        run: go install "github.com/kubernetes-csi/csi-test/v5/cmd/csi-sanity@${CSI_TEST_VERSION}"
+
+      - name: Fetch the csi-sanity runner of upstream PR 14296 (CI checkout only)
+        run: |
+          set -euo pipefail
+          git fetch --no-tags --depth=1 "$UPSTREAM_REPO" "$PR_14296_HEAD"
+          mkdir -p "$DRIVER_DIR/test/sanity"
+          git show "$PR_14296_HEAD:$DRIVER_DIR/test/sanity/run-csi-sanity.sh" > "$DRIVER_DIR/test/sanity/run-csi-sanity.sh"
+          chmod +x "$DRIVER_DIR/test/sanity/run-csi-sanity.sh"
+          sha256sum "$DRIVER_DIR/test/sanity/run-csi-sanity.sh"
+
+      - name: Run csi-sanity
+        run: |
+          sudo -E env "PATH=${PATH}" "GOCACHE=${RUNNER_TEMP}/root-gocache" "GOMODCACHE=$(go env GOMODCACHE)" \
+            "ARTIFACTS=${RUNNER_TEMP}/csi-sanity" "CSI_SANITY=$(go env GOPATH)/bin/csi-sanity" \
+            "${DRIVER_DIR}/test/sanity/run-csi-sanity.sh"
+
+      - name: Upload the csi-sanity driver log
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: csi-sanity
+          path: ${{ runner.temp }}/csi-sanity
+          if-no-files-found: ignore
+
+  build-and-push:
+    name: Publish immutable CSI image
+    needs: test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: write
+      attestations: write
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set immutable image tag
+        id: tag
+        run: |
+          VERSION="upstream-main-${UPSTREAM_MAIN:0:10}-pr14295-${PR_14295_HEAD:0:10}-${GITHUB_SHA:0:12}"
+          case "$VERSION" in
+            ''|*[!A-Za-z0-9_.-]*) echo 'Invalid image version' >&2; exit 1 ;;
+          esac
+          printf 'version=%s\n' "$VERSION" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: ${{ env.DRIVER_DIR }}/go.mod
+          cache-dependency-path: ${{ env.DRIVER_DIR }}/go.sum
+
+      # main.version must be set: the CSI sidecars refuse an empty
+      # GetPluginInfo version and the pod crash-loops.
+      - name: Build static amd64 CSI binary for the image
+        working-directory: ${{ env.DRIVER_DIR }}
+        env:
+          DRIVER_VERSION: ${{ steps.tag.outputs.version }}
+        run: |
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -a -trimpath \
+            -ldflags "-X main.version=${DRIVER_VERSION} -extldflags '-static'" \
+            -o bin/directvolplugin ./cmd/directvolplugin
+          file bin/directvolplugin
+          output="$(bin/directvolplugin --version 2>&1)"
+          printf '%s\n' "$output"
+          grep -F -- "$DRIVER_VERSION" <<< "$output"
+
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: pamanseau
+          password: ${{ secrets.GHCR_TOKEN }}
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      # The upstream Dockerfile, unchanged: it copies bin/directvolplugin.
+      - name: Build and push the CSI image
+        id: push
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: ${{ env.DRIVER_DIR }}
+          platforms: linux/amd64
+          push: true
+          tags: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ steps.tag.outputs.version }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.version=${{ steps.tag.outputs.version }}
+            ai.kubetee.upstream.main=${{ env.UPSTREAM_MAIN }}
+            ai.kubetee.upstream.pr14295=${{ env.PR_14295_HEAD }}
+
+      - name: Record source, run, tag and digest
+        env:
+          DIGEST: ${{ steps.push.outputs.digest }}
+          TAG_NAME: ${{ steps.tag.outputs.version }}
+        run: |
+          test "${DIGEST#sha256:}" != "$DIGEST"
+          {
+            printf 'Source: `%s`\n\n' "${{ github.server_url }}/${{ github.repository }}/commit/${{ github.sha }}"
+            printf 'Upstream main: `%s`, PR 14295 head: `%s`\n\n' "$UPSTREAM_MAIN" "$PR_14295_HEAD"
+            printf 'Workflow run: `%s`\n\n' "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+            printf 'Image: `%s/%s:%s@%s`\n' "$REGISTRY" "$IMAGE_NAME" "$TAG_NAME" "$DIGEST"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Generate image provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          subject-digest: ${{ steps.push.outputs.digest }}
+          push-to-registry: true
+
+      - name: Verify the public immutable digest
+        run: docker buildx imagetools inspect "${REGISTRY}/${IMAGE_NAME}@${{ steps.push.outputs.digest }}"
